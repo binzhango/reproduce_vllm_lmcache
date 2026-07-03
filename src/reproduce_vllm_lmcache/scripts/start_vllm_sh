@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# === CRITICAL: avoid vLLM OMP deadlock on macOS arm64 ===
+export VLLM_CPU_OMP_THREADS_BIND=nobind
+export OMP_NUM_THREADS=1
+export KMP_BLOCKTIME=0
+
+# CPU device + gloo rendezvous
+export VLLM_DEVICE=cpu
+export VLLM_CPU_KVCACHE_SPACE=1
+export VLLM_HOST_IP=127.0.0.1
+export GLOO_SOCKET_IFNAME=lo0
+
+VLLM_MODEL="${VLLM_MODEL:-facebook/opt-125m}"
+VLLM_PORT="${VLLM_PORT:-18000}"
+# vLLM's macOS CPU build supports FP32 and FP16; BF16 can fail EngineCore init.
+VLLM_DTYPE="${VLLM_DTYPE:-bfloat16}"
+VLLM_LOG_FILE="${VLLM_LOG_FILE:-/tmp/reproduce_vllm_lmcache_vllm.log}"
+VLLM_ENFORCE_EAGER="${VLLM_ENFORCE_EAGER:-1}"
+LMCACHE_HOST="${LMCACHE_HOST:-127.0.0.1}"
+LMCACHE_ZMQ_PORT="${LMCACHE_ZMQ_PORT:-5555}"
+LMCACHE_HTTP_PORT="${LMCACHE_HTTP_PORT:-8080}"
+LMCACHE_TRANSFER_MODE="${LMCACHE_TRANSFER_MODE:-lmcache_driven}"
+LMCACHE_HEALTHCHECK_TIMEOUT="${LMCACHE_HEALTHCHECK_TIMEOUT:-60}"
+
+if lsof -nP -iTCP:"${VLLM_PORT}" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "ERROR: vLLM port ${VLLM_PORT} is already in use."
+  lsof -nP -iTCP:"${VLLM_PORT}" -sTCP:LISTEN || true
+  exit 1
+fi
+
+echo "Waiting for LMCache healthcheck on ${LMCACHE_HOST}:${LMCACHE_HTTP_PORT}"
+for _ in $(seq 1 "${LMCACHE_HEALTHCHECK_TIMEOUT}"); do
+  if curl -fsS \
+      "http://${LMCACHE_HOST}:${LMCACHE_HTTP_PORT}/healthcheck" >/dev/null 2>&1; then
+    echo "LMCache is healthy"
+    break
+  fi
+  sleep 1
+done
+
+if ! curl -fsS \
+    "http://${LMCACHE_HOST}:${LMCACHE_HTTP_PORT}/healthcheck" >/dev/null 2>&1; then
+  echo "ERROR: LMCache did not become healthy within ${LMCACHE_HEALTHCHECK_TIMEOUT}s."
+  echo "Start it first with src/reproduce_vllm_lmcache/scripts/start_lmcache.sh."
+  exit 1
+fi
+
+KV_TRANSFER_CONFIG=$(cat <<JSON
+{
+  "kv_connector": "LMCacheMPConnector",
+  "kv_role": "kv_both",
+  "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
+  "kv_connector_extra_config": {
+    "lmcache.mp.host": "tcp://${LMCACHE_HOST}",
+    "lmcache.mp.port": ${LMCACHE_ZMQ_PORT},
+    "lmcache.mp.mp_transfer_mode": "${LMCACHE_TRANSFER_MODE}"
+  }
+}
+JSON
+)
+
+echo "Writing vLLM logs to ${VLLM_LOG_FILE}"
+
+VLLM_ARGS=(
+  serve "${VLLM_MODEL}"
+  --port "${VLLM_PORT}"
+  --dtype "${VLLM_DTYPE}"
+  --disable-hybrid-kv-cache-manager
+  --no-enable-prefix-caching
+  --max-model-len 2048
+  --max-num-seqs 1
+  --kv-transfer-config "${KV_TRANSFER_CONFIG}"
+)
+
+if [ "${VLLM_ENFORCE_EAGER}" = "1" ]; then
+  VLLM_ARGS+=(--enforce-eager)
+fi
+
+vllm "${VLLM_ARGS[@]}" 2>&1 | tee "${VLLM_LOG_FILE}"
