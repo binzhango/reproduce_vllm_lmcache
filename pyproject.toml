@@ -1,0 +1,33 @@
+[project]
+name = "reproduce-vllm-lmcache"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "binzhango", email = "zhangengr@hotmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "cython>=3.2.8",
+    "lmcache",
+    "setuptools-rust>=1.9.0",
+    "setuptools-scm>=8.0",
+    "vllm",
+]
+
+[project.scripts]
+reproduce-vllm-lmcache = "reproduce_vllm_lmcache:main"
+
+[build-system]
+requires = ["uv_build>=0.11.26,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+no-build-isolation-package = ["lmcache"]
+
+[tool.uv.sources]
+lmcache = { path = "./LMCache", editable = true }
+vllm = { path = "./vllm", editable = true }
